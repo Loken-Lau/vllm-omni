@@ -2907,49 +2907,53 @@ def test_complete_outputs_omni_client_error_does_not_deadlock_with_abort_or_term
         assert plane._native_requests["bad"].skip_chunk_send is True
 
 
-def test_get_processor_request_state_synchronizes_with_deferred_cleanup():
+def test_get_processor_request_state_synchronizes_with_deferred_cleanup(monkeypatch):
     plane = _real_cleanup_plane()
-    plane._request_ids_mapping["internal"] = "external"
+    lock = plane._lock
+    cleanup_started = threading.Event()
+    registration_waiting = threading.Event()
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                registration_waiting.set()
+                assert lock.acquire(timeout=5)
+
+        def __exit__(self, *_):
+            lock.release()
+
+    class PausingState(dict):
+        def pop(self, key, default=None):
+            if key == "external":
+                cleanup_started.set()
+                assert registration_waiting.wait(timeout=5)
+                assert not hasattr(plane, "_dyn_state")
+                assert "_dyn_state" not in plane._processor_request_state_attrs
+            return super().pop(key, default)
+
+    plane._ming3_chunk_state = PausingState()
     ming3_state = plane.get_processor_request_state("_ming3_chunk_state")
     ming3_state.update({"internal": object(), "external": object(), "other": object()})
+    plane._request_ids_mapping["internal"] = "external"
+    plane._pending_save_counts["external"] = 1
     plane.cleanup_finished_request("internal")
-    assert list(plane._ming3_chunk_state) == ["other"]
+    assert set(ming3_state) == {"external", "other"}
 
-    errors: list[BaseException] = []
-    stop = threading.Event()
+    monkeypatch.setattr(plane, "_lock", ObservedLock())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cleanup = pool.submit(plane._decrement_pending_save_count, "external")
+        assert cleanup_started.wait(timeout=5)
+        state = plane.get_processor_request_state("_dyn_state")
+        cleanup.result(timeout=5)
 
-    def register_worker():
-        try:
-            for i in range(200):
-                state = plane.get_processor_request_state(f"_dyn_state_{i}")
-                state["ext-key"] = i
-        except BaseException as exc:
-            errors.append(exc)
-        finally:
-            stop.set()
+    assert set(ming3_state) == {"other"}
 
-    def cleanup_worker():
-        try:
-            while not stop.is_set():
-                with plane._lock:
-                    plane._clear_send_state_key("ext-key")
-        except BaseException as exc:
-            errors.append(exc)
-
-    t_reg = threading.Thread(target=register_worker)
-    t_clean = threading.Thread(target=cleanup_worker)
-    t_clean.start()
-    t_reg.start()
-    t_reg.join(timeout=5)
-    t_clean.join(timeout=5)
-
-    assert not t_reg.is_alive()
-    assert not t_clean.is_alive()
-    assert errors == []
-    with plane._lock:
-        plane._clear_send_state_key("ext-key")
-    for i in range(200):
-        assert "ext-key" not in getattr(plane, f"_dyn_state_{i}")
+    plane._request_ids_mapping["next"] = "next-ext"
+    ming3_state["next-ext"] = 1
+    state.update({"next": 1, "next-ext": 2, "other": 3})
+    plane.cleanup_finished_request("next")
+    assert state == {"other": 3}
+    assert set(ming3_state) == {"other"}
 
 
 def _wait_for_consumer_chunk(
